@@ -1,5 +1,5 @@
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, from_json, current_timestamp
+from pyspark.sql.functions import col, from_json, current_timestamp, lit
 from pyspark.sql.types import StructType, StructField, StringType, DoubleType
 
 KAFKA_BOOTSTRAP = "localhost:9092"
@@ -16,11 +16,19 @@ spark = (
 
 spark.sparkContext.setLogLevel("WARN")
 
-# Define a simple JSON schema
+# Kafka payload is nested (pokemontcg.io), so we parse only what we need.
 schema = StructType([
-    StructField("card_name", StringType()),
-    StructField("price", DoubleType()),
-    StructField("currency", StringType())
+    StructField("event_time_utc", StringType(), True),
+    StructField("source", StringType(), True),
+    StructField("card_id", StringType(), True),
+    StructField("card", StructType([
+        StructField("name", StringType(), True),
+        StructField("cardmarket", StructType([
+            StructField("prices", StructType([
+                StructField("trendPrice", DoubleType(), True),
+            ]), True)
+        ]), True),
+    ]), True),
 ])
 
 # 1) Read raw stream from Kafka
@@ -33,13 +41,17 @@ df_raw = (
     .load()
 )
 
-# 2) Parse JSON in value column
+# 2) Parse JSON in value column and flatten to the demo schema
 df_parsed = (
     df_raw
     .selectExpr("CAST(value AS STRING) as json_str")
-    .select(from_json(col("json_str"), schema).alias("data"))
-    .select("data.*")
-    .withColumn("ingest_ts", current_timestamp())
+    .select(from_json(col("json_str"), schema).alias("j"))
+    .select(
+        col("j.card.name").alias("card_name"),
+        col("j.card.cardmarket.prices.trendPrice").alias("price"),
+        lit("EUR").alias("currency"),
+        current_timestamp().alias("ingest_ts"),
+    )
 )
 
 # 3) Write to HDFS as Parquet
