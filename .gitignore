@@ -16,3 +16,25 @@ __pycache__/
 hadoop-*
 spark-*
 .venv/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtualenv
+.venv/
+venv/
+
+# Spark / Hadoop
+checkpoint/
+checkpoints/
+*.crc
+
+# Local outputs
+/tmp/
+*.log
+
+# OS
+.DS_Store
