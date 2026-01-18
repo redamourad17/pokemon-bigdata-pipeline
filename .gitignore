@@ -1,0 +1,17 @@
+# Data
+pokemon_data/
+*.txt
+
+# Secrets
+.env
+*.key
+*.pem
+
+# System
+__pycache__/
+*.log
+.snap/
+
+# Hadoop / Spark leftovers
+hadoop-*
+spark-*
