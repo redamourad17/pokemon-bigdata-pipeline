@@ -1,100 +1,86 @@
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import regexp_replace, split, array_contains, col
+from pyspark.sql import functions as F
+
 
 def main():
     spark = (
         SparkSession.builder
-        .appName("PokemonTCGDexETL")
+        .appName("PokemonETL-Curated")
         .getOrCreate()
     )
 
-    # === 1. Paths ===
-    raw_cards_path = "hdfs:///data/pokemon/raw/tcgdex_cards_full_en.csv"
-    raw_sets_path = "hdfs:///data/pokemon/raw/tcgdex_sets_en.csv"
+    # === Paths ===
+    raw_path = "hdfs://master:9000/demo/kafka_to_hdfs"
+    curated_path = "hdfs://master:9000/demo/curated/cards_prices"
+    expensive_path = "hdfs://master:9000/demo/curated/cards_expensive"
 
-    curated_cards_path = "hdfs:///data/pokemon/curated/cards_en"
-    curated_sets_path = "hdfs:///data/pokemon/curated/sets_en"
-    curated_fire_cards_path = "hdfs:///data/pokemon/curated/cards_fire_en"
+    # === Read raw parquet ===
+    df = spark.read.parquet(raw_path)
 
-    # === 2. Read raw CSVs ===
-    cards_full = spark.read.csv(raw_cards_path, header=True, inferSchema=True)
-    sets = spark.read.csv(raw_sets_path, header=True, inferSchema=True)
-
-    # === 3. Clean column names for sets and cards ===
-    # sets: id/name -> set_id/set_name
-    sets2 = (
-        sets
-        .withColumnRenamed("id", "set_id")
-        .withColumnRenamed("name", "set_name")
-    )
-
-    # cards: set.id/set.name -> set_id/set_name
-    cards2 = (
-        cards_full
-        .withColumnRenamed("set.id", "set_id")
-        .withColumnRenamed("set.name", "set_name")
-    )
-
-    # === 4. Build a proper types_array column ===
-    # types is a STRING like "['Fire', 'Colorless']"; convert to array.
-    cards3 = cards2.withColumn(
-        "types_array",
-        split(
-            regexp_replace("types", "[\\[\\]' ]", ""),  # remove [ ] ' and spaces
-            ","
+    # === Validate expected schema ===
+    required = {"card_name", "price", "currency", "ingest_ts"}
+    missing = required - set(df.columns)
+    if missing:
+        raise RuntimeError(
+            f"Input parquet schema mismatch. Missing columns: {sorted(missing)}. "
+            f"Found columns: {df.columns}"
         )
+
+    # === Basic cleanup / normalization ===
+    curated = (
+        df.select(
+            F.col("card_name").alias("name"),
+            F.col("price").cast("double").alias("price"),
+            F.upper(F.col("currency")).alias("currency"),
+            F.col("ingest_ts").alias("ingest_ts"),
+        )
+        .withColumn("name", F.trim(F.col("name")))
+        .withColumn("ingest_ts", F.to_timestamp("ingest_ts"))
     )
 
-    # === 5. Select a curated set of columns (plus pricing.* if present) ===
-    pricing_cols = [c for c in cards3.columns if c.startswith("pricing.")]
-    base_cols = [
-        "id",
-        "localId",
-        "name",
-        "category",
-        "rarity",
-        "hp",
-        "stage",
-        "set_id",
-        "set_name",
-        "types",
-        "types_array",
-        "updated"
-    ]
-    # Only keep columns that actually exist
-    base_cols = [c for c in base_cols if c in cards3.columns]
-
-    curated_cards = cards3.select(*base_cols, *pricing_cols)
-
-    # === 6. Derive a Fire-only subset (just as an example mart) ===
-    fire_cards = curated_cards.filter(array_contains(col("types_array"), "Fire"))
-
-    # === 7. Write curated tables as Parquet ===
-    (
-        curated_cards
-        .write
-        .mode("overwrite")
-        .parquet(curated_cards_path)
+    # Remove junk rows (null names, null/negative prices)
+    curated = curated.filter(
+        F.col("name").isNotNull() &
+        (F.length(F.col("name")) > 0) &
+        F.col("price").isNotNull() &
+        (F.col("price") >= 0)
     )
 
-    (
-        sets2
-        .write
-        .mode("overwrite")
-        .parquet(curated_sets_path)
+    # Add a stable-ish id for the curated dataset (good for downstream joins)
+    curated = curated.withColumn(
+        "card_id",
+        F.sha2(F.concat_ws("||", F.col("name"), F.col("currency")), 256)
     )
 
-    (
-        fire_cards
-        .write
-        .mode("overwrite")
-        .parquet(curated_fire_cards_path)
+    # Optional: basic dedup (keep latest by ingest_ts for same name+currency)
+    w = (
+        F.window(F.col("ingest_ts"), "365 days")  # just to allow orderBy in a deterministic way
+    )
+    # simpler dedup: use row_number over partition
+    from pyspark.sql.window import Window
+    win = Window.partitionBy("card_id").orderBy(F.col("ingest_ts").desc_nulls_last())
+    curated = (
+        curated.withColumn("rn", F.row_number().over(win))
+        .filter(F.col("rn") == 1)
+        .drop("rn")
     )
 
-    print("✅ ETL finished.")
-    print("  - Curated cards:", curated_cards_path)
-    print("  - Curated sets:", curated_sets_path)
-    print("  - Fire cards:", curated_fire_cards_path)
+    # === Mart: expensive cards (top prices) ===
+    expensive = curated.filter(F.col("price") >= 20)
+
+    # === Write outputs ===
+    curated.write.mode("overwrite").parquet(curated_path)
+    expensive.write.mode("overwrite").parquet(expensive_path)
+
+    # Small console summary (nice for screenshots)
+    total = curated.count()
+    exp_count = expensive.count()
+    print("✅ ETL finished successfully.")
+    print(f"  - Input: {raw_path}")
+    print(f"  - Curated rows: {total}")
+    print(f"  - Expensive rows (>=20): {exp_count}")
+    print(f"  - Curated output: {curated_path}")
+    print(f"  - Expensive output: {expensive_path}")
 
     spark.stop()
 

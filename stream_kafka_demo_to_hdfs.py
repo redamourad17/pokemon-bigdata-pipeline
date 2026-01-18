@@ -2,8 +2,8 @@ from pyspark.sql import SparkSession
 from pyspark.sql.functions import col, from_json, current_timestamp
 from pyspark.sql.types import StructType, StructField, StringType, DoubleType
 
-KAFKA_BOOTSTRAP = "master:9092"
-TOPIC = "pokemon_demo"
+KAFKA_BOOTSTRAP = "localhost:9092"
+TOPIC = "pokemon_raw_cards"
 
 HDFS_OUTPUT_PATH = "hdfs://master:9000/demo/kafka_to_hdfs"
 HDFS_CHECKPOINT_PATH = "hdfs://master:9000/demo/checkpoints/kafka_to_hdfs"
